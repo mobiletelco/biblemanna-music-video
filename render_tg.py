@@ -133,22 +133,18 @@ def ensure_tesseract():
     print('tesseract install attempted, present=' + str(_TESS), flush=True)
     return _TESS
 
-def ocr_card(image_path):
-    """Reads what the card prints: a verse reference or a -GOD/-JESUS/-LORD/-CHRIST
-    attribution, plus the words above it. Returns a dict or None."""
-    if not ensure_tesseract():
-        return None
-    big = str(image_path) + '.ocr.png'
+def _ocr_text(png, psm):
     try:
-        subprocess.run(['ffmpeg', '-v', 'error', '-y', '-i', str(image_path),
-                        '-vf', 'scale=2160:-1,format=gray', big],
-                       check=True, timeout=180, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        out = subprocess.run(['tesseract', big, 'stdout', '--psm', '6'],
-                             capture_output=True, text=True, timeout=180).stdout
+        return subprocess.run(['tesseract', png, 'stdout', '--psm', str(psm), '-l', 'eng'],
+                              capture_output=True, text=True, timeout=240).stdout
     except Exception:
-        return None
+        return ''
+
+def _parse_lines(out):
     lines = [' '.join(l.split()) for l in out.splitlines()]
-    lines = [l for l in lines if l]
+    return [l for l in lines if l]
+
+def _card_from_lines(lines):
     ref_idx, ref = None, None
     for i, line in enumerate(lines):
         m = REF_RE.fullmatch(line.strip(' .,'))
@@ -162,6 +158,59 @@ def ocr_card(image_path):
         if attrib:
             body = [l for l in lines[:i] if not _brand(l)]
             return {'kind': 'quote', 'text': _fix_iam(' '.join(body)), 'ref': None, 'attrib': attrib}
+    return None
+
+def ocr_card(image_path):
+    """Reads what the card prints: a verse reference or a -GOD/-JESUS/-LORD/-CHRIST
+    attribution, plus the words above it. Returns a dict or None.
+    Several reads are tried (plain gray, upscaled, binarised; page-segmentation 6
+    and 3) because one pass reads one card and returns nothing on another."""
+    if not ensure_tesseract():
+        return None
+    base = str(image_path) + '.ocr'
+    variants = [
+        (['scale=2160:-1,format=gray'], 'gray2160', 6),
+        (['scale=2160:-1,format=gray'], 'gray2160', 3),
+        (['scale=1440:-1,format=gray,eq=contrast=1.6:brightness=0.05'], 'contrast1440', 6),
+        (['format=gray,negate'], 'negate', 6),
+    ]
+    for vf, tag, psm in variants:
+        png = f'{base}-{tag}-{psm}.png'
+        try:
+            subprocess.run(['ffmpeg', '-v', 'error', '-y', '-i', str(image_path), '-vf', ','.join(vf), png],
+                           check=True, timeout=180, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except Exception:
+            continue
+        lines = _parse_lines(_ocr_text(png, psm))
+        print(f'ocr pass {tag}/psm{psm}: {len(lines)} line(s)', flush=True)
+        card = _card_from_lines(lines)
+        if card and (card.get('ref') or card.get('attrib')):
+            return card
+    # Last resort: prepare the page with Pillow instead of ffmpeg (a decoder
+    # difference on the runner is one way the reads above come back empty).
+    try:
+        from PIL import Image, ImageOps
+        im = Image.open(str(image_path)).convert('L')
+        w, h = im.size
+        scale = max(1.0, 2160.0 / max(1, w))
+        im = im.resize((int(w * scale), int(h * scale)), Image.LANCZOS)
+        im = ImageOps.autocontrast(im)
+        pil_png = f'{base}-pil.png'
+        im.point(lambda v: 255 if v > 140 else 0).save(pil_png)
+        for psm in (6, 3):
+            lines = _parse_lines(_ocr_text(pil_png, psm))
+            print(f'ocr pass pil/psm{psm}: {len(lines)} line(s)', flush=True)
+            card = _card_from_lines(lines)
+            if card and (card.get('ref') or card.get('attrib')):
+                return card
+    except Exception as e:
+        print('ocr pil pass failed: ' + type(e).__name__, flush=True)
+    try:
+        ver = subprocess.run(['tesseract', '--version'], capture_output=True, text=True, timeout=30).stdout.splitlines()[:1]
+        langs = subprocess.run(['tesseract', '--list-langs'], capture_output=True, text=True, timeout=30).stdout.replace('\n', ' ')
+        print('ocr gave nothing; tesseract=' + ' '.join(ver) + ' langs=' + langs[:120], flush=True)
+    except Exception:
+        pass
     return None
 
 def name_from_card_name(card_name):
