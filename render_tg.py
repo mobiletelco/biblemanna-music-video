@@ -158,6 +158,16 @@ def _card_from_lines(lines):
         if attrib:
             body = [l for l in lines[:i] if not _brand(l)]
             return {'kind': 'quote', 'text': _fix_iam(' '.join(body)), 'ref': None, 'attrib': attrib}
+    # The attribution is often read on the same line as the words ("... wisdom.
+    # -CHRIST"), so a line-by-line match misses it and the card looks unreadable.
+    joined = ' '.join(lines)
+    m = re.search(r'[-\u2013\u2014]\s*([A-Za-z|1!]{2,12})\s*[.,;:!?]?\s*$', joined)
+    if m:
+        attrib = normalise_attribution(m.group(1))
+        if attrib:
+            return {'kind': 'quote', 'text': _fix_iam(joined[:m.start()].strip()), 'ref': None, 'attrib': attrib}
+    if lines:
+        print('ocr lines: ' + str(len(lines)) + ' last=' + lines[-1][:60], flush=True)
     return None
 
 def ocr_card(image_path):
