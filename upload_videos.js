@@ -1,12 +1,13 @@
-// upload_videos.js <outDir> <style> <chatId> [batchId]
-// POSTs rendered MP4s (post/ and story/ subdirs) to the Apps Script router
-// callback in chunks bounded by MEASURED ENCODED request size. Google's 50 MB
-// POST quota covers OUTBOUND UrlFetch only; incoming doPost bodies have no
-// published limit and practitioner tests only confirm ~24 MB passes, so every
-// request is asserted under 19 MB encoded (base64 inflates ~37%).
-// A single file above the per-file ceiling fails loudly by name instead of
-// producing an oversized request. Under the user's render semantics (30s cap,
-// ~2.2 Mbps total) an MP4 is ~8 MB, so the ceiling has headroom.
+// upload_videos.js [outDir] [style] [chatId] [batchId]
+// POSTs rendered MP4s to the Apps Script router callback in chunks bounded by
+// MEASURED ENCODED request size. Google's 50 MB POST quota covers OUTBOUND
+// UrlFetch only; incoming doPost bodies have no published limit and practitioner
+// tests only confirm ~24 MB passes, so every request is asserted under 19 MB
+// encoded (base64 inflates ~37%).
+// Videos now live in per-kind folders (black-post, white-post, black-story,
+// white-story) because the bot decides each card's kind, so every file carries
+// its own style to the router. out-videos/meta.json may carry mismatch warnings
+// from the renderer; they ride on the final chunk.
 // Env: CALLBACK_URL, CALLBACK_SECRET. Logs never print either.
 const fs = require('fs');
 const path = require('path');
@@ -15,16 +16,20 @@ const [outDir, style, chatId, batchId] = process.argv.slice(2);
 const { CALLBACK_URL, CALLBACK_SECRET } = process.env;
 if (!CALLBACK_URL || !CALLBACK_SECRET) throw new Error('callback config missing');
 
-const MAX_REQ_BYTES = 19 * 1024 * 1024;  // encoded JSON budget per request
+const MAX_REQ_BYTES = 19 * 1024 * 1024; // encoded JSON budget per request
 const MAX_FILE_BYTES = 14 * 1024 * 1024; // single-video ceiling (~8 MB expected)
+
+let mismatch = [];
+try { mismatch = JSON.parse(fs.readFileSync(path.join(outDir, 'meta.json'), 'utf8')).mismatch || []; } catch (e) {}
 
 (async () => {
   const files = [];
-  for (const fmt of ['post', 'story']) {
-    const d = path.join(outDir, fmt);
-    if (!fs.existsSync(d)) continue;
-    for (const f of fs.readdirSync(d).filter(x => x.endsWith('.mp4')).sort()) {
-      files.push({ name: f, fmt, path: path.join(d, f), size: fs.statSync(path.join(d, f)).size });
+  for (const dirName of fs.readdirSync(outDir).sort()) {
+    const m = /^(black|white)-(post|story)$/.exec(dirName);
+    if (!m) continue;
+    const dir = path.join(outDir, dirName);
+    for (const f of fs.readdirSync(dir).filter(x => x.endsWith('.mp4')).sort()) {
+      files.push({ name: f, fmt: m[2], style: m[1], path: path.join(dir, f), size: fs.statSync(path.join(dir, f)).size });
     }
   }
   if (!files.length) throw new Error('no videos found');
@@ -37,14 +42,16 @@ const MAX_FILE_BYTES = 14 * 1024 * 1024; // single-video ceiling (~8 MB expected
   const flush = async (done) => {
     if (!chunk.length) return;
     idx++;
-    const payload = { callback_secret: CALLBACK_SECRET, kind: 'videos', style, chat_id: chatId, batch_id: batchId || '',
-                      count: chunk.length, done,
-                      files: chunk.map(f => ({ name: f.name, fmt: f.fmt, b64: fs.readFileSync(f.path).toString('base64') })) };
+    const payload = {
+      callback_secret: CALLBACK_SECRET, kind: 'videos', style, chat_id: chatId, batch_id: batchId || '',
+      count: chunk.length, done,
+      files: chunk.map(f => ({ name: f.name, fmt: f.fmt, style: f.style, b64: fs.readFileSync(f.path).toString('base64') }))
+    };
+    if (done && mismatch.length) payload.mismatch = mismatch;
     const body = JSON.stringify(payload);
     const bytes = Buffer.byteLength(body);
     if (bytes > MAX_REQ_BYTES) throw new Error(`encoded request ${bytes} bytes exceeds budget - chunker bug`);
-    const res = await fetch(CALLBACK_URL, {
-      method: 'POST', headers: { 'Content-Type': 'application/json' }, body });
+    const res = await fetch(CALLBACK_URL, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body });
     if (!res.ok) throw new Error('callback failed: ' + res.status);
     sent += chunk.length;
     console.log(`chunk ${idx}: ${chunk.length} videos, ${bytes} bytes encoded, accepted`);
