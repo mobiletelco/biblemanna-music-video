@@ -255,13 +255,20 @@ def _foot_lines(image_path):
     out_lines = []
     try:
         from PIL import Image
-        import numpy as np
         im = Image.open(str(image_path)).convert('L')
         w, h = im.size
-        a = np.array(im)
         top = int(h * 0.40)
-        sub = a[top:, :]
-        ink = (sub < 235).sum(axis=1) > 3
+        strip = im.crop((0, top, w, h))
+        px = strip.load()
+        ink = []
+        for y in range(strip.height):
+            hits = 0
+            for x in range(0, strip.width, 4):
+                if px[x, y] < 235:
+                    hits += 1
+                    if hits > 1:
+                        break
+            ink.append(hits > 1)
         bands, start = [], None
         for i, d in enumerate(ink):
             if d and start is None:
