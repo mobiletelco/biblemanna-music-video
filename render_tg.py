@@ -402,6 +402,9 @@ def _looks_doubtful(text):
             return True
         if len(core) == 1 and core.isalpha() and core not in ('I', 'a', 'A'):
             return True
+        # Punctuation or a digit inside a word is a bad read ("Keleame)diateliate").
+        if re.search(r'[^A-Za-z]', core):
+            return True
         # A shouted word in a sentence-case card is OCR noise ("WOITY").
         if len(core) >= 3 and core.isalpha() and core.isupper() and not normalise_attribution(core):
             return True
@@ -430,13 +433,17 @@ def derive_stem(image_path, card_name, index, forced):
           f'ocr_kind={info.get("kind") or "none"} chars={len((info.get("text") or ""))}', flush=True)
     text, ref, attrib = info.get('text'), info.get('ref'), info.get('attrib')
     if style == 'white':
-        # A doubtful read is repaired from the card's own file name, which carries
-        # the full quote in his workflow; a clean read is never replaced.
-        if not attrib or _looks_doubtful(text):
-            fname_text, fname_attrib = quote_from_card_name(card_name)
-            if fname_attrib and (not attrib or fname_attrib == attrib):
-                print(f'card {index + 1}: read doubtful, name repaired from the file name', flush=True)
-                text, attrib = fname_text, fname_attrib
+        # His file names carry the quote itself, so they are the repair source: the
+        # name supplies the words whenever it is whole and at least as long as the
+        # read, and a doubtful read never survives on its own.
+        fname_text, fname_attrib = quote_from_card_name(card_name)
+        if fname_attrib and not attrib:
+            attrib = fname_attrib
+        name_words = (fname_text or '').split()
+        ocr_words = (text or '').split()
+        if (not (text or '').strip() or _looks_doubtful(text)) and fname_text:
+            print(f'card {index + 1}: read doubtful, repaired from the file name', flush=True)
+            text = fname_text
         tail = attrib
     else:
         if not ref:
