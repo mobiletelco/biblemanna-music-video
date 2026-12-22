@@ -89,35 +89,71 @@ REF_RE = re.compile('(' + BOOKS + r')\.?\s*(\d{1,3})\s*[:.\-\u2013]\s*(\d{1,3})(
 
 MAX_NAME = 180
 
-def verse_stem(name, index):
-    """His rule (22 Dec 2026): the file is named after the whole verse the card
-    carries, then a dash, then the reference - for example
-    "The name of the LORD is a strong tower - Proverbs 18.10".
-    The verse text and the reference are read from the card's own file name (the
-    Drive name he sends, which the card generator builds from the verse and the
-    reference at its end). Nothing is paraphrased or shortened; only characters
-    a file name cannot hold are removed and repeated spaces are collapsed. Past
-    MAX_NAME the text is trimmed at a word boundary and the reference is kept.
-    Falls back to BibleManna-NN when the name holds no reference."""
-    fallback = f'BibleManna-{index + 1:02d}'
-    if not name:
-        return fallback
-    base = str(name).rsplit('/', 1)[-1]
+def _ref_from_match(m):
+    book = ' '.join(m.group(1).split())
+    ref = f'{book} {m.group(2)}.{m.group(3)}'
+    if m.group(4):
+        ref += f'-{m.group(4)}'
+    return ref
+
+def ocr_card(image_path):
+    """Reads the verse text and the reference printed on the card itself, so the
+    name comes from what the card actually says rather than from a file name
+    Telegram may have shortened. Returns (text, reference) or (None, None)."""
+    big = str(image_path) + '.ocr.png'
+    try:
+        subprocess.run(['ffmpeg', '-v', 'error', '-y', '-i', str(image_path),
+                        '-vf', 'scale=2160:-1,format=gray', big],
+                       check=True, timeout=180, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        out = subprocess.run(['tesseract', big, 'stdout', '--psm', '6'],
+                             capture_output=True, text=True, timeout=180).stdout
+    except Exception:
+        return None, None
+    lines = [' '.join(l.split()) for l in out.splitlines()]
+    lines = [l for l in lines if l]
+    ref_idx, ref = None, None
+    for i, line in enumerate(lines):
+        m = REF_RE.fullmatch(line.strip(' .,'))
+        if m:
+            ref_idx, ref = i, _ref_from_match(m)
+    if ref_idx is None:
+        return None, None
+    body = [l for l in lines[:ref_idx] if not re.fullmatch(r'(?i)bible\s*manna', l)]
+    return ' '.join(body).strip(), ref
+
+def name_from_card_name(card_name):
+    """Fallback when the card cannot be read: the reference at the end of the
+    file name Telegram delivered, with whatever text precedes it."""
+    if not card_name:
+        return None, None
+    base = str(card_name).rsplit('/', 1)[-1]
     last = None
     for m in REF_RE.finditer(base):
         last = m
     if not last:
-        return fallback
-    book = ' '.join(last.group(1).split())
-    ref = f'{book} {last.group(2)}.{last.group(3)}'
-    if last.group(4):
-        ref += f'-{last.group(4)}'
-    text = base[:last.start()]
-    text = re.sub(r'[\\/:*?"<>|]', ' ', text)      # only what a file name cannot hold
-    text = ' '.join(text.split()).strip(' -\u2013\u2014|:;,.')
+        return None, None
+    return base[:last.start()], _ref_from_match(last)
+
+def clean_text(text):
+    text = re.sub(r'[\\/:*?"<>|]', ' ', text or '')   # only what a file name cannot hold
+    return ' '.join(text.split()).strip(' -\u2013\u2014|:;,.')
+
+def derive_stem(image_path, card_name, index):
+    """His rule (22 Dec 2026): the file is named after the whole verse the card
+    carries, then a dash, then the reference - for example
+    "The name of the LORD is a strong tower: the righteous runneth into it, and is safe - Proverbs 18.10".
+    The text is read off the card itself (OCR), never paraphrased or shortened;
+    the file name is only a fallback. Past MAX_NAME the text is trimmed at a word
+    boundary and the reference is kept intact at the end."""
+    text, ref = ocr_card(image_path)
+    if not ref:
+        text, ref = name_from_card_name(card_name)
+    if not ref:
+        return f'BibleManna-{index + 1:02d}'
+    text = clean_text(text)
     if not text:
         return ref
-    room = MAX_NAME - len(ref) - 3                    # " - " plus the reference
+    room = MAX_NAME - len(ref) - 3
     if len(text) > room:
         text = text[:max(0, room)]
         if ' ' in text:
@@ -167,7 +203,7 @@ def render(job, folder, out):
         offset = slot * VIDEO_DURATION
         remaining = audio_len - offset
         short = remaining < VIDEO_DURATION
-        stem = unique_stem(verse_stem(card_name, i), used_stems)
+        stem = unique_stem(derive_stem(image, card_name, i), used_stems)
         common_in = ['-loop', '1', '-i', str(image)]
         if offset > 0:
             common_in += ['-ss', str(offset)]
