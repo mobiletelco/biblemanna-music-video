@@ -315,6 +315,9 @@ def _looks_doubtful(text):
             return True
         if len(core) == 1 and core.isalpha() and core not in ('I', 'a', 'A'):
             return True
+        # A shouted word in a sentence-case card is OCR noise ("WOITY").
+        if len(core) >= 3 and core.isalpha() and core.isupper() and not normalise_attribution(core):
+            return True
     return False
 
 def derive_stem(image_path, card_name, index, forced):
