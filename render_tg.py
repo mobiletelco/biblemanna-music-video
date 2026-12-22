@@ -133,16 +133,26 @@ def ensure_tesseract():
     print('tesseract install attempted, present=' + str(_TESS), flush=True)
     return _TESS
 
-def _ocr_text(png, psm):
+def _ocr_text(png, psm, whitelist=None):
+    cmd = ['tesseract', png, 'stdout', '--psm', str(psm), '-l', 'eng']
+    if whitelist:
+        cmd += ['-c', 'tessedit_char_whitelist=' + whitelist]
     try:
-        return subprocess.run(['tesseract', png, 'stdout', '--psm', str(psm), '-l', 'eng'],
-                              capture_output=True, text=True, timeout=240).stdout
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=240).stdout
     except Exception:
         return ''
 
 def _parse_lines(out):
     lines = [' '.join(l.split()) for l in out.splitlines()]
     return [l for l in lines if l]
+
+def _png(src, png, vf):
+    try:
+        subprocess.run(['ffmpeg', '-v', 'error', '-y', '-i', str(src), '-vf', vf, png],
+                       check=True, timeout=180, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return True
+    except Exception:
+        return False
 
 def _card_from_lines(lines):
     ref_idx, ref = None, None
@@ -158,105 +168,110 @@ def _card_from_lines(lines):
         if attrib:
             body = [l for l in lines[:i] if not _brand(l)]
             return {'kind': 'quote', 'text': _fix_iam(' '.join(body)), 'ref': None, 'attrib': attrib}
-    # The attribution is often read on the same line as the words ("... wisdom.
-    # -CHRIST"), so a line-by-line match misses it and the card looks unreadable.
     joined = ' '.join(lines)
     m = re.search(r'[-\u2013\u2014]\s*([A-Za-z|1!]{2,12})\s*[.,;:!?]?\s*$', joined)
     if m:
         attrib = normalise_attribution(m.group(1))
         if attrib:
             return {'kind': 'quote', 'text': _fix_iam(joined[:m.start()].strip()), 'ref': None, 'attrib': attrib}
-    if lines:
-        print('ocr lines: ' + str(len(lines)) + ' last=' + lines[-1][:60], flush=True)
     return None
 
-def _card_text_from_full(image_path):
-    """The words above the attribution, taken from a full-page read. None when
-    no pass produced text, so the caller keeps what it has."""
-    for vf in ('scale=2160:-1,format=gray', 'format=gray,negate'):
-        png = str(image_path) + '.full-' + ('g' if 'scale' in vf else 'n') + '.png'
-        try:
-            subprocess.run(['ffmpeg', '-v', 'error', '-y', '-i', str(image_path), '-vf', vf, png],
-                           check=True, timeout=180, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        except Exception:
+def _strip_attrib(txt):
+    m = re.search(r'[-\u2013\u2014]\s*([A-Za-z|1!]{2,12})\s*[.,;:!?]?\s*$', txt or '')
+    if m and normalise_attribution(m.group(1)):
+        return txt[:m.start()].strip()
+    return (txt or '').strip()
+
+def _best_text(candidates):
+    """The cleanest read of the card's words: letters count in favour, stray
+    symbols from a bad pass count against, and a dangling fragment after the
+    last full stop is dropped."""
+    best, best_score = None, None
+    for t in candidates:
+        t = _strip_attrib(' '.join((t or '').split()))
+        if not t:
             continue
-        lines = _parse_lines(_ocr_text(png, 6))
-        if lines:
-            body = [l for l in lines if not _brand(l)]
-            txt = ' '.join(body).strip()
-            m = re.search(r'[-\u2013\u2014]\s*([A-Za-z|1!]{2,12})\s*[.,;:!?]?\s*$', txt)
-            if m and normalise_attribution(m.group(1)):
-                txt = txt[:m.start()]
-            return txt.strip()
-    return None
-
-def ocr_card(image_path):
-    """Reads what the card prints: a verse reference or a -GOD/-JESUS/-LORD/-CHRIST
-    attribution, plus the words above it. Returns a dict or None.
-    Several reads are tried (plain gray, upscaled, binarised; page-segmentation 6
-    and 3) because one pass reads one card and returns nothing on another."""
-    if not ensure_tesseract():
+        letters = sum(c.isalpha() for c in t)
+        junk = sum(1 for c in t if not (c.isalnum() or c in " .,;:!?'\u2019-\u2013\u2014"))
+        score = letters - 4 * junk
+        if best_score is None or score > best_score:
+            best, best_score = t, score
+    if not best:
         return None
-    base = str(image_path) + '.ocr'
-    variants = [
-        (['scale=2160:-1,format=gray'], 'gray2160', 6),
-        (['scale=2160:-1,format=gray'], 'gray2160', 3),
-        (['scale=1440:-1,format=gray,eq=contrast=1.6:brightness=0.05'], 'contrast1440', 6),
-        (['format=gray,negate'], 'negate', 6),
-    ]
-    for vf, tag, psm in variants:
-        png = f'{base}-{tag}-{psm}.png'
-        try:
-            subprocess.run(['ffmpeg', '-v', 'error', '-y', '-i', str(image_path), '-vf', ','.join(vf), png],
-                           check=True, timeout=180, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        except Exception:
-            continue
-        lines = _parse_lines(_ocr_text(png, psm))
-        print(f'ocr pass {tag}/psm{psm}: {len(lines)} line(s)', flush=True)
-        card = _card_from_lines(lines)
-        if card and (card.get('ref') or card.get('attrib')):
-            return card
-    # Last resort: prepare the page with Pillow instead of ffmpeg (a decoder
-    # difference on the runner is one way the reads above come back empty).
+    m = re.search(r'\.\s+([^.\s]{0,12})$', best)
+    if m and not re.search(r'[a-z]{3}', m.group(1)):
+        best = best[:m.start() + 1]
+    return best.strip()
+
+def _foot_attrib(image_path):
+    """The -GOD/-JESUS/-LORD/-CHRIST line sits at the foot of the card and is the
+    line the full-page reads lose most often. Read that strip alone, capitals
+    only, so the word comes back whole."""
     try:
         from PIL import Image, ImageOps
         im = Image.open(str(image_path)).convert('L')
         w, h = im.size
-        scale = max(1.0, 2160.0 / max(1, w))
-        im = im.resize((int(w * scale), int(h * scale)), Image.LANCZOS)
-        im = ImageOps.autocontrast(im)
-        pil_png = f'{base}-pil.png'
-        im.point(lambda v: 255 if v > 140 else 0).save(pil_png)
-        for psm in (6, 3):
-            lines = _parse_lines(_ocr_text(pil_png, psm))
-            print(f'ocr pass pil/psm{psm}: {len(lines)} line(s)', flush=True)
-            card = _card_from_lines(lines)
-            if card and (card.get('ref') or card.get('attrib')):
-                return card
-        # The attribution sits at the foot of the card and is the one line the
-        # page reads keep losing, so read the bottom strip on its own.
-        base_im = Image.open(str(image_path)).convert('L')
-        bw, bh = base_im.size
-        strip = base_im.crop((0, int(bh * 0.62), bw, bh))
-        strip = strip.resize((bw * 2, int(bh * 0.38) * 2), Image.LANCZOS)
-        strip = ImageOps.autocontrast(strip)
-        strip_png = f'{base}-foot.png'
-        strip.save(strip_png)
-        for psm in (6, 7, 11):
-            lines = _parse_lines(_ocr_text(strip_png, psm))
-            print(f'ocr pass foot/psm{psm}: {len(lines)} line(s)' + (' last=' + lines[-1][:40] if lines else ''), flush=True)
-            card = _card_from_lines(lines)
-            if card and card.get('attrib'):
-                card['text'] = _fix_iam(_card_text_from_full(image_path) or card.get('text') or '')
-                return card
-    except Exception as e:
-        print('ocr pil pass failed: ' + type(e).__name__, flush=True)
-    try:
-        ver = subprocess.run(['tesseract', '--version'], capture_output=True, text=True, timeout=30).stdout.splitlines()[:1]
-        langs = subprocess.run(['tesseract', '--list-langs'], capture_output=True, text=True, timeout=30).stdout.replace('\n', ' ')
-        print('ocr gave nothing; tesseract=' + ' '.join(ver) + ' langs=' + langs[:120], flush=True)
+        strip = im.crop((0, int(h * 0.60), w, h))
+        sw, sh = strip.size
+        strip = ImageOps.autocontrast(strip.resize((sw * 2, sh * 2), Image.LANCZOS))
+        png = str(image_path) + '.foot.png'
+        strip.save(png)
     except Exception:
-        pass
+        return None
+    for psm in (7, 6, 11):
+        out = _ocr_text(png, psm, whitelist='ABCDEFGHIJKLMNOPQRSTUVWXYZ-')
+        for line in _parse_lines(out):
+            attrib = normalise_attribution(line)
+            if attrib:
+                print(f'foot psm{psm}: attribution read', flush=True)
+                return attrib
+    return None
+
+def ocr_card(image_path):
+    """Reads what the card prints: a verse reference, or the quote's words plus
+    its -GOD/-JESUS/-LORD/-CHRIST. The attribution is read from the foot of the
+    card first because that is the line page reads drop; the words come from a
+    full-page read."""
+    if not ensure_tesseract():
+        return None
+    base = str(image_path) + '.ocr'
+    full = None
+    candidates = []
+    variants = [
+        ('scale=2160:-1,format=gray', 'gray2160', 6),
+        ('scale=2160:-1,format=gray', 'gray2160', 3),
+        ('scale=1440:-1,format=gray,eq=contrast=1.6:brightness=0.05', 'contrast1440', 6),
+        ('format=gray,negate', 'negate', 6),
+    ]
+    for vf, tag, psm in variants:
+        png = f'{base}-{tag}-{psm}.png'
+        if not _png(image_path, png, vf):
+            continue
+        lines = _parse_lines(_ocr_text(png, psm))
+        print(f'ocr pass {tag}/psm{psm}: {len(lines)} line(s)', flush=True)
+        card = _card_from_lines(lines)
+        if card and card.get('ref'):
+            return card                      # a verse card: the reference settles it
+        if card and card.get('attrib'):
+            candidates.append(card.get('text') or '')
+            if not full:
+                full = card
+    attrib = _foot_attrib(image_path)
+    if attrib:
+        if not candidates:
+            for vf, tag, psm in variants[:2]:
+                png = f'{base}-{tag}-{psm}.png'
+                if _png(image_path, png, vf):
+                    body = [l for l in _parse_lines(_ocr_text(png, psm)) if not _brand(l)]
+                    t = _strip_attrib(' '.join(body))
+                    if t:
+                        candidates.append(t)
+        text = _best_text(candidates)
+        if text:
+            return {'kind': 'quote', 'text': _fix_iam(text), 'ref': None, 'attrib': attrib}
+    if full:
+        return full
+    print('ocr gave nothing for this card', flush=True)
     return None
 
 def name_from_card_name(card_name):
@@ -287,6 +302,21 @@ def clean_text(text):
     text = re.sub(r'[\\/\x00-\x1f]', ' ', text or '')
     return ' '.join(text.split()).strip(' -\u2013\u2014|;,.')
 
+def _looks_doubtful(text):
+    """A garbled read shows up as letters glued to digits ("1am"), a capital in
+    the middle of a word ("WOITy") or stray single letters ("Ci O I D")."""
+    for tk in (text or '').split():
+        core = tk.strip('.,;:!?"\u2019()')
+        if not core:
+            continue
+        if re.match(r'^\d+[A-Za-z]', core):
+            return True
+        if re.search(r'[a-z][A-Z]', core):
+            return True
+        if len(core) == 1 and core.isalpha() and core not in ('I', 'a', 'A'):
+            return True
+    return False
+
 def derive_stem(image_path, card_name, index, forced):
     """His final rule: "If I forget to give the command, it can always choose the
     colour to build the video."
@@ -310,8 +340,13 @@ def derive_stem(image_path, card_name, index, forced):
           f'ocr_kind={info.get("kind") or "none"} chars={len((info.get("text") or ""))}', flush=True)
     text, ref, attrib = info.get('text'), info.get('ref'), info.get('attrib')
     if style == 'white':
-        if not attrib:
-            text, attrib = quote_from_card_name(card_name)
+        # A doubtful read is repaired from the card's own file name, which carries
+        # the full quote in his workflow; a clean read is never replaced.
+        if not attrib or _looks_doubtful(text):
+            fname_text, fname_attrib = quote_from_card_name(card_name)
+            if fname_attrib and (not attrib or fname_attrib == attrib):
+                print(f'card {index + 1}: read doubtful, name repaired from the file name', flush=True)
+                text, attrib = fname_text, fname_attrib
         tail = attrib
     else:
         if not ref:
