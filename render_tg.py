@@ -88,6 +88,7 @@ BOOKS = (r'(?:[1-3]\s*(?:John|Samuel|Kings|Corinthians|Thessalonians|Timothy|Pet
 REF_RE = re.compile('(' + BOOKS + r')\.?\s*(\d{1,3})\s*[:.\-\u2013]\s*(\d{1,3})(?:\s*[-\u2013]\s*(\d{1,3}))?', re.I)
 
 MAX_NAME = 180
+ATTRIBUTIONS = ('GOD', 'JESUS', 'LORD', 'CHRIST')
 
 def _ref_from_match(m):
     book = ' '.join(m.group(1).split())
@@ -96,33 +97,26 @@ def _ref_from_match(m):
         ref += f'-{m.group(4)}'
     return ref
 
-_TESS = None
+def _brand(line):
+    return bool(re.fullmatch(r'(?i)bible\s*manna', line))
 
-def ensure_tesseract():
-    """Tesseract reads the card text. Install it once if the runner does not
-    carry it (the repo token cannot edit the workflow file)."""
-    global _TESS
-    if _TESS is not None:
-        return _TESS
-    if shutil.which('tesseract'):
-        _TESS = True
-        return True
-    try:
-        subprocess.run(['sudo', 'apt-get', 'update', '-qq'], timeout=300,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        subprocess.run(['sudo', 'apt-get', 'install', '-y', '-qq', 'tesseract-ocr'], timeout=600,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    except Exception:
-        pass
-    _TESS = shutil.which('tesseract') is not None
-    return _TESS
+def _fix_iam(text):
+    # OCR reads a capital I as l or |: "lam working" is "I am working".
+    return re.sub(r'^[lI|]\s*am\b', 'I am', text.strip())
+
+def normalise_attribution(line):
+    letters = re.sub(r'[^A-Z]', '', (line or '').upper())
+    if not letters:
+        return None
+    import difflib
+    best = max(ATTRIBUTIONS, key=lambda a: difflib.SequenceMatcher(None, letters, a).ratio())
+    return best if difflib.SequenceMatcher(None, letters, best).ratio() >= 0.6 else None
 
 def ocr_card(image_path):
-    """Reads the verse text and the reference printed on the card itself, so the
-    name comes from what the card actually says rather than from a file name
-    Telegram may have shortened. Returns (text, reference) or (None, None)."""
+    """Reads what the card prints: a verse reference or a -GOD/-JESUS/-LORD/-CHRIST
+    attribution, plus the words above it. Returns a dict or None."""
     if not ensure_tesseract():
-        return None, None
+        return None
     big = str(image_path) + '.ocr.png'
     try:
         subprocess.run(['ffmpeg', '-v', 'error', '-y', '-i', str(image_path),
@@ -131,7 +125,7 @@ def ocr_card(image_path):
         out = subprocess.run(['tesseract', big, 'stdout', '--psm', '6'],
                              capture_output=True, text=True, timeout=180).stdout
     except Exception:
-        return None, None
+        return None
     lines = [' '.join(l.split()) for l in out.splitlines()]
     lines = [l for l in lines if l]
     ref_idx, ref = None, None
@@ -139,14 +133,18 @@ def ocr_card(image_path):
         m = REF_RE.fullmatch(line.strip(' .,'))
         if m:
             ref_idx, ref = i, _ref_from_match(m)
-    if ref_idx is None:
-        return None, None
-    body = [l for l in lines[:ref_idx] if not re.fullmatch(r'(?i)bible\s*manna', l)]
-    return ' '.join(body).strip(), ref
+    if ref_idx is not None:
+        body = [l for l in lines[:ref_idx] if not _brand(l)]
+        return {'kind': 'verse', 'text': ' '.join(body).strip(), 'ref': ref, 'attrib': None}
+    for i in range(len(lines) - 1, -1, -1):
+        attrib = normalise_attribution(lines[i])
+        if attrib:
+            body = [l for l in lines[:i] if not _brand(l)]
+            return {'kind': 'quote', 'text': _fix_iam(' '.join(body)), 'ref': None, 'attrib': attrib}
+    return None
 
 def name_from_card_name(card_name):
-    """Fallback when the card cannot be read: the reference at the end of the
-    file name Telegram delivered, with whatever text precedes it."""
+    """Fallback: the reference at the end of the file name Telegram delivered."""
     if not card_name:
         return None, None
     base = str(card_name).rsplit('/', 1)[-1]
@@ -157,34 +155,59 @@ def name_from_card_name(card_name):
         return None, None
     return base[:last.start()], _ref_from_match(last)
 
+def quote_from_card_name(card_name):
+    """Fallback for quote cards: '<quote text> -GOD' in the file name."""
+    if not card_name:
+        return None, None
+    base = re.sub(r'\.\w{2,4}$', '', str(card_name).rsplit('/', 1)[-1])
+    m = re.search(r'[-\u2013\u2014]\s*(' + '|'.join(ATTRIBUTIONS) + r')\s*$', base, re.I)
+    if not m:
+        return None, None
+    return _fix_iam(base[:m.start()]), m.group(1).upper()
+
 def clean_text(text):
     # Google Drive holds almost anything; only the path separators and control
     # characters have to go, so the verse reads exactly as the card prints it.
     text = re.sub(r'[\\/\x00-\x1f]', ' ', text or '')
     return ' '.join(text.split()).strip(' -\u2013\u2014|;,.')
 
-def derive_stem(image_path, card_name, index):
-    """His rule (22 Dec 2026): the file is named after the whole verse the card
-    carries, then a dash, then the reference - for example
-    "The name of the LORD is a strong tower: the righteous runneth into it, and is safe - Proverbs 18.10".
-    The text is read off the card itself (OCR), never paraphrased or shortened;
-    the file name is only a fallback. Past MAX_NAME the text is trimmed at a word
-    boundary and the reference is kept intact at the end."""
-    text, ref = ocr_card(image_path)
-    if not ref:
-        text, ref = name_from_card_name(card_name)
-    if not ref:
-        return f'BibleManna-{index + 1:02d}'
+def derive_stem(image_path, card_name, index, forced):
+    """His rule, final: the command decides the kind - /biblemanna_video is verses,
+    /biblemann_video_quotes (either spelling) is quotes - and the folder and the
+    name follow the command. The background colour never re-routes a card; it only
+    warns when a white quote card arrives on the verse command or the reverse.
+    The name is the words the card
+    carries, then a dash, then its reference (verse) or its
+    -GOD/-JESUS/-LORD/-CHRIST (quote). The card is read by OCR; the file name only
+    repairs a doubtful read. A forced card that does not match is reported."""
+    seen = detect_bg_color(image_path)
+    style = forced or seen
+    warn = None
+    if forced and seen != forced:
+        kind = 'white quote card' if seen == 'white' else 'black verse card'
+        warn = f'card {index + 1} looks like a {kind}'
+    info = ocr_card(image_path) or {}
+    text, ref, attrib = info.get('text'), info.get('ref'), info.get('attrib')
+    if style == 'white':
+        if not attrib:
+            text, attrib = quote_from_card_name(card_name)
+        tail = attrib
+    else:
+        if not ref:
+            text, ref = name_from_card_name(card_name)
+        tail = ref
+    if not tail:
+        return style, f'BibleManna-{index + 1:02d}', warn
     text = clean_text(text)
     if not text:
-        return ref
-    room = MAX_NAME - len(ref) - 3
+        return style, tail, warn
+    room = MAX_NAME - len(tail) - 3
     if len(text) > room:
         text = text[:max(0, room)]
         if ' ' in text:
             text = text[:text.rfind(' ')]
-        text = text.rstrip(' -\u2013\u2014|:;,.')
-    return f'{text} - {ref}' if text else ref
+        text = text.rstrip(' -\u2013\u2014|;,.')
+    return style, (f'{text} - {tail}' if text else tail), warn
 
 def unique_stem(stem, used):
     if stem not in used:
@@ -202,13 +225,17 @@ def render(job, folder, out):
         p = folder / f'audio-{i}.mp3'
         download(fid, p)
         audio_paths.append(p)
-    post_dir = out / 'post'; story_dir = out / 'story'
-    post_dir.mkdir(parents=True, exist_ok=True); story_dir.mkdir(parents=True, exist_ok=True)
+    def outdir(style, fmt):
+        d = out / f'{style}-{fmt}'
+        d.mkdir(parents=True, exist_ok=True)
+        return d
     videos = []
     audio_lens = [ffprobe_duration(p) for p in audio_paths]
     sections = [max(1, int(math.ceil(l / VIDEO_DURATION))) for l in audio_lens]
     total_sections = sum(sections)
     used_stems = {}
+    warnings = []
+    forced = job.get('style') if job.get('style') in ('black', 'white') else None
     for i, item in enumerate(images):
         fid = item.get('file_id') if isinstance(item, dict) else item
         card_name = item.get('name') if isinstance(item, dict) else None
@@ -228,7 +255,10 @@ def render(job, folder, out):
         offset = slot * VIDEO_DURATION
         remaining = audio_len - offset
         short = remaining < VIDEO_DURATION
-        stem = unique_stem(derive_stem(image, card_name, i), used_stems)
+        style, stem, warn = derive_stem(image, card_name, i, forced)
+        if warn:
+            warnings.append(warn)
+        stem = unique_stem(stem, used_stems)
         common_in = ['-loop', '1', '-i', str(image)]
         if offset > 0:
             common_in += ['-ss', str(offset)]
@@ -237,10 +267,10 @@ def render(job, folder, out):
                       '-pix_fmt', 'yuv420p', '-b:v', '2000k',
                       '-c:a', 'aac', '-b:a', '128k', '-ar', '44100',
                       '-movflags', '+faststart']
-        post = post_dir / f'{stem}.mp4'
+        post = outdir(style, 'post') / f'{stem}.mp4'
         run(['ffmpeg', '-v', 'error', '-y', *common_in, *common_enc, str(post)])
         bg = detect_bg_color(image)
-        story = story_dir / f'{stem}.mp4'
+        story = outdir(style, 'story') / f'{stem}.mp4'
         run(['ffmpeg', '-v', 'error', '-y', *common_in,
              '-filter_complex',
              'scale=1080:1920:force_original_aspect_ratio=decrease,'
@@ -250,6 +280,10 @@ def render(job, folder, out):
             if v.stat().st_size > 49 * 1024 * 1024:
                 raise ValueError('Output exceeds Telegram video size limit')
         videos.append((post, story, audio.name if hasattr(audio, 'name') else str(i % len(audio_paths) + 1), short))
+    try:
+        (out / 'meta.json').write_text(json.dumps({'mismatch': warnings}))
+    except Exception:
+        pass
     return videos
 
 if __name__ == '__main__':
