@@ -170,6 +170,26 @@ def _card_from_lines(lines):
         print('ocr lines: ' + str(len(lines)) + ' last=' + lines[-1][:60], flush=True)
     return None
 
+def _card_text_from_full(image_path):
+    """The words above the attribution, taken from a full-page read. None when
+    no pass produced text, so the caller keeps what it has."""
+    for vf in ('scale=2160:-1,format=gray', 'format=gray,negate'):
+        png = str(image_path) + '.full-' + ('g' if 'scale' in vf else 'n') + '.png'
+        try:
+            subprocess.run(['ffmpeg', '-v', 'error', '-y', '-i', str(image_path), '-vf', vf, png],
+                           check=True, timeout=180, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except Exception:
+            continue
+        lines = _parse_lines(_ocr_text(png, 6))
+        if lines:
+            body = [l for l in lines if not _brand(l)]
+            txt = ' '.join(body).strip()
+            m = re.search(r'[-\u2013\u2014]\s*([A-Za-z|1!]{2,12})\s*[.,;:!?]?\s*$', txt)
+            if m and normalise_attribution(m.group(1)):
+                txt = txt[:m.start()]
+            return txt.strip()
+    return None
+
 def ocr_card(image_path):
     """Reads what the card prints: a verse reference or a -GOD/-JESUS/-LORD/-CHRIST
     attribution, plus the words above it. Returns a dict or None.
@@ -212,6 +232,22 @@ def ocr_card(image_path):
             print(f'ocr pass pil/psm{psm}: {len(lines)} line(s)', flush=True)
             card = _card_from_lines(lines)
             if card and (card.get('ref') or card.get('attrib')):
+                return card
+        # The attribution sits at the foot of the card and is the one line the
+        # page reads keep losing, so read the bottom strip on its own.
+        base_im = Image.open(str(image_path)).convert('L')
+        bw, bh = base_im.size
+        strip = base_im.crop((0, int(bh * 0.62), bw, bh))
+        strip = strip.resize((bw * 2, int(bh * 0.38) * 2), Image.LANCZOS)
+        strip = ImageOps.autocontrast(strip)
+        strip_png = f'{base}-foot.png'
+        strip.save(strip_png)
+        for psm in (6, 7, 11):
+            lines = _parse_lines(_ocr_text(strip_png, psm))
+            print(f'ocr pass foot/psm{psm}: {len(lines)} line(s)' + (' last=' + lines[-1][:40] if lines else ''), flush=True)
+            card = _card_from_lines(lines)
+            if card and card.get('attrib'):
+                card['text'] = _fix_iam(_card_text_from_full(image_path) or card.get('text') or '')
                 return card
     except Exception as e:
         print('ocr pil pass failed: ' + type(e).__name__, flush=True)
