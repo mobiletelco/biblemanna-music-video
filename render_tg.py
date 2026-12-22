@@ -103,15 +103,17 @@ def _brand(line):
 
 def _fix_iam(text):
     # OCR reads a capital I as l or |: "lam working" is "I am working".
-    return re.sub(r'^[lI|]\s*am\b', 'I am', text.strip())
+    return re.sub(r'^[lI|1]\s*am\b', 'I am', re.sub(r'^1am\b', 'I am', text.strip()))
 
 def normalise_attribution(line):
     letters = re.sub(r'[^A-Z]', '', (line or '').upper())
     if not letters:
         return None
     import difflib
+    if not (2 <= len(letters) <= 9):
+        return None
     best = max(ATTRIBUTIONS, key=lambda a: difflib.SequenceMatcher(None, letters, a).ratio())
-    return best if difflib.SequenceMatcher(None, letters, best).ratio() >= 0.6 else None
+    return best if difflib.SequenceMatcher(None, letters, best).ratio() >= 0.7 else None
 
 def ensure_tesseract():
     """Tesseract reads the card text. Install it once if the runner does not
@@ -193,84 +195,133 @@ def _best_text(candidates):
             continue
         letters = sum(c.isalpha() for c in t)
         junk = sum(1 for c in t if not (c.isalnum() or c in " .,;:!?'\u2019-\u2013\u2014"))
-        score = letters - 4 * junk
+        # A read with a shouted or digit-glued word is a bad pass even when it is
+        # longer ("WOITY" beats "worry" on length alone), and a read that ends on a
+        # full stop is a complete sentence.
+        score = letters - 4 * junk - (40 if _looks_doubtful(t) else 0) + (5 if t.rstrip().endswith(('.', '!', '?', '"')) else 0)
         if best_score is None or score > best_score:
             best, best_score = t, score
     if not best:
         return None
+    # "...faithful efforts. cy H D a RLWALT" - the tail after the last full stop is
+    # page noise, not words: drop it when it is mostly one- and two-letter scraps.
+    tail = re.search(r'\.\s+(.{1,40})$', best)
+    if tail:
+        toks = tail.group(1).split()
+        if len(toks) >= 2 and sum(1 for t in toks if len(t.strip('.,;:!?')) <= 2) >= 2:
+            best = best[:tail.start() + 1]
     m = re.search(r'\.\s+([^.\s]{0,12})$', best)
     if m and not re.search(r'[a-z]{3}', m.group(1)):
         best = best[:m.start() + 1]
     return best.strip()
 
-def _foot_attrib(image_path):
-    """The -GOD/-JESUS/-LORD/-CHRIST line sits at the foot of the card and is the
-    line the full-page reads lose most often. Read that strip alone, capitals
-    only, so the word comes back whole."""
-    try:
-        from PIL import Image, ImageOps
-        im = Image.open(str(image_path)).convert('L')
-        w, h = im.size
-        strip = im.crop((0, int(h * 0.60), w, h))
-        sw, sh = strip.size
-        strip = ImageOps.autocontrast(strip.resize((sw * 2, sh * 2), Image.LANCZOS))
-        png = str(image_path) + '.foot.png'
-        strip.save(png)
-    except Exception:
-        return None
-    for psm in (7, 6, 11):
-        out = _ocr_text(png, psm, whitelist='ABCDEFGHIJKLMNOPQRSTUVWXYZ-')
-        for line in _parse_lines(out):
-            attrib = normalise_attribution(line)
-            if attrib:
-                print(f'foot psm{psm}: attribution read', flush=True)
-                return attrib
+def _attrib_score(line, word):
+    letters = re.sub(r'[^A-Z]', '', (line or '').upper())
+    if not letters:
+        return 0.0
+    import difflib
+    L = len(word)
+    cands = {letters}
+    for size in (L - 1, L, L + 1, L + 2):
+        if size <= 0:
+            continue
+        for i in range(0, max(1, len(letters) - size + 1)):
+            cands.add(letters[i:i + size])
+    return max(difflib.SequenceMatcher(None, c, word).ratio() for c in cands if c)
+
+def _pick_attribution(lines):
+    """Chooses -GOD/-JESUS/-LORD/-CHRIST from every read of the card: the strongest
+    single fragment wins, and it must clearly beat the next candidate."""
+    pool = [l for l in lines if l and len(l) <= 18] or lines
+    best_score, best, runner = 0.0, None, 0.0
+    for w in ATTRIBUTIONS:
+        vals = sorted((_attrib_score(l, w) for l in pool), reverse=True)
+        top = vals[0] if vals else 0.0
+        second = max([v for v in vals[1:3]] or [0.0])
+        if top > best_score:
+            runner = max(runner, best_score)
+            best_score, best = top, w
+        else:
+            runner = max(runner, top)
+    if best and best_score >= 0.7 and best_score - runner >= 0.08:
+        return best
     return None
 
+def _foot_lines(image_path):
+    """Reads of the attribution line. His cards print it light grey on white with
+    a shadow at the foot of the card, so the lowest band of ink is isolated first
+    and then read through a threshold sweep: that is the difference between
+    "GOD"/"IESUS"/"TR CHRIST" and nothing at all."""
+    out_lines = []
+    try:
+        from PIL import Image
+        import numpy as np
+        im = Image.open(str(image_path)).convert('L')
+        w, h = im.size
+        a = np.array(im)
+        top = int(h * 0.40)
+        sub = a[top:, :]
+        ink = (sub < 235).sum(axis=1) > 3
+        bands, start = [], None
+        for i, d in enumerate(ink):
+            if d and start is None:
+                start = i
+            elif not d and start is not None:
+                bands.append((start, i)); start = None
+        if start is not None:
+            bands.append((start, len(ink)))
+        bands = [b for b in bands if b[1] - b[0] > 8]
+        if not bands:
+            return out_lines
+        y0, y1 = bands[-1]
+        tight = im.crop((0, top + y0 - 6, w, top + y1 + 6))
+        for th in (190, 200, 210, 220):
+            b = tight.point(lambda v: 0 if v < th else 255)
+            f = f'{str(image_path)}.foot{th}.png'
+            b.resize((b.width * 3, b.height * 3), Image.LANCZOS).save(f)
+            for psm in (7, 8, 6):
+                out_lines += _parse_lines(_ocr_text(f, psm, whitelist='ABCDEFGHIJKLMNOPQRSTUVWXYZ-'))
+    except Exception as e:
+        print('foot read failed: ' + type(e).__name__, flush=True)
+    return out_lines
+
 def ocr_card(image_path):
-    """Reads what the card prints: a verse reference, or the quote's words plus
-    its -GOD/-JESUS/-LORD/-CHRIST. The attribution is read from the foot of the
-    card first because that is the line page reads drop; the words come from a
-    full-page read."""
+    """Reads what the card prints: a verse reference, or the quote's words plus its
+    -GOD/-JESUS/-LORD/-CHRIST. Every read is kept: a reference settles a verse
+    card, the attribution is chosen from all reads (foot included), and the words
+    come from the cleanest full read."""
     if not ensure_tesseract():
         return None
     base = str(image_path) + '.ocr'
-    full = None
-    candidates = []
     variants = [
         ('scale=2160:-1,format=gray', 'gray2160', 6),
         ('scale=2160:-1,format=gray', 'gray2160', 3),
         ('scale=1440:-1,format=gray,eq=contrast=1.6:brightness=0.05', 'contrast1440', 6),
         ('format=gray,negate', 'negate', 6),
     ]
+    passes, read_lines = [], []
     for vf, tag, psm in variants:
         png = f'{base}-{tag}-{psm}.png'
         if not _png(image_path, png, vf):
             continue
         lines = _parse_lines(_ocr_text(png, psm))
         print(f'ocr pass {tag}/psm{psm}: {len(lines)} line(s)', flush=True)
+        passes.append(lines)
+        read_lines.extend(lines)
         card = _card_from_lines(lines)
         if card and card.get('ref'):
             return card                      # a verse card: the reference settles it
-        if card and card.get('attrib'):
-            candidates.append(card.get('text') or '')
-            if not full:
-                full = card
-    attrib = _foot_attrib(image_path)
+    read_lines.extend(_foot_lines(image_path))
+    attrib = _pick_attribution(read_lines)
+    texts = []
+    for lines in passes:
+        body = [l for l in lines if not _brand(l)]
+        texts.append(' '.join(body))
+    text = _best_text(texts)
+    if attrib and text:
+        return {'kind': 'quote', 'text': _fix_iam(text), 'ref': None, 'attrib': attrib}
     if attrib:
-        if not candidates:
-            for vf, tag, psm in variants[:2]:
-                png = f'{base}-{tag}-{psm}.png'
-                if _png(image_path, png, vf):
-                    body = [l for l in _parse_lines(_ocr_text(png, psm)) if not _brand(l)]
-                    t = _strip_attrib(' '.join(body))
-                    if t:
-                        candidates.append(t)
-        text = _best_text(candidates)
-        if text:
-            return {'kind': 'quote', 'text': _fix_iam(text), 'ref': None, 'attrib': attrib}
-    if full:
-        return full
+        return {'kind': 'quote', 'text': '', 'ref': None, 'attrib': attrib}
     print('ocr gave nothing for this card', flush=True)
     return None
 
@@ -286,15 +337,44 @@ def name_from_card_name(card_name):
         return None, None
     return base[:last.start()], _ref_from_match(last)
 
+_SHORT_WORDS = {'a','an','and','as','at','be','but','by','can','do','for','go','he','her','his','how','i','if','in','is','it','its','let','may','me','my','new','no','not','of','on','one','or','our','out','so','the','to','up','us','was','we','who','why','yes','you','your'}
+
+def _repair_name(base):
+    """Telegram truncates long document names and breaks a word across the cut
+    ("...new_ho pe_into..."), so the repair joins a short fragment to the next
+    word, turns underscores into spaces and drops the trailing ellipsis."""
+    base = re.sub(r'\.\w{2,4}$', '', str(base or ''))
+    base = base.replace('_', ' ')
+    base = re.sub(r'\s*(\.\.\.|\u2026)\s*$', '', base).strip()
+    toks = base.split()
+    out = []
+    i = 0
+    while i < len(toks):
+        t = toks[i]
+        if (len(t) <= 3 and i + 1 < len(toks) and t.isalpha() and len(toks[i + 1]) <= 3
+                and toks[i + 1].isalpha() and t.lower() not in _SHORT_WORDS
+                and toks[i + 1].lower() not in _SHORT_WORDS):
+            out.append(t + toks[i + 1])
+            i += 2
+            continue
+        out.append(t)
+        i += 1
+    return ' '.join(out).strip()
+
 def quote_from_card_name(card_name):
-    """Fallback for quote cards: '<quote text> -GOD' in the file name."""
+    """Fallback for quote cards: '<quote text> -GOD' in the file name, with the
+    attribution possibly cut off by Telegram's name limit."""
     if not card_name:
         return None, None
-    base = re.sub(r'\.\w{2,4}$', '', str(card_name).rsplit('/', 1)[-1])
+    raw = str(card_name).rsplit('/', 1)[-1]
+    base = _repair_name(raw)
     m = re.search(r'[-\u2013\u2014]\s*(' + '|'.join(ATTRIBUTIONS) + r')\s*$', base, re.I)
-    if not m:
-        return None, None
-    return _fix_iam(base[:m.start()]), m.group(1).upper()
+    if m:
+        return _fix_iam(base[:m.start()]), m.group(1).upper()
+    m = re.search(r'\b(' + '|'.join(ATTRIBUTIONS) + r')\b', base, re.I)
+    if m:
+        return _fix_iam((base[:m.start()] + base[m.end():])), m.group(1).upper()
+    return _fix_iam(base), None
 
 def clean_text(text):
     # Google Drive holds almost anything; only the path separators and control
@@ -356,6 +436,12 @@ def derive_stem(image_path, card_name, index, forced):
             text, ref = name_from_card_name(card_name)
         tail = ref
     if not tail:
+        # His rule: a quote card is never named BibleManna-NN. If no attribution
+        # could be read or repaired, name it from whatever the card or the file
+        # name says, and only fall back to a placeholder when both are empty.
+        words = clean_text(text) if text else clean_text(_repair_name(card_name))
+        if words:
+            return style, words, warn
         return style, f'BibleManna-{index + 1:02d}', warn
     text = clean_text(text)
     if not text:
