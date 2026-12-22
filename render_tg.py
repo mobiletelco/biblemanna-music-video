@@ -18,7 +18,7 @@ their tick columns, and that is where the batch status lives (his rule,
 22 Dec 2026). 1-10 images and 1-10 audios per batch, 20 MB Telegram download
 cap per input (bot API limit).
 """
-import json, math, os, pathlib, re, subprocess, sys, tempfile, urllib.request, urllib.parse
+import json, math, os, pathlib, re, shutil, subprocess, sys, tempfile, urllib.request, urllib.parse
 
 TOKEN = os.environ.get('TELEGRAM_BOT_TOKEN', '')
 # Owner-only allowlist: comma-separated Telegram chat IDs, set as a repository
@@ -96,10 +96,33 @@ def _ref_from_match(m):
         ref += f'-{m.group(4)}'
     return ref
 
+_TESS = None
+
+def ensure_tesseract():
+    """Tesseract reads the card text. Install it once if the runner does not
+    carry it (the repo token cannot edit the workflow file)."""
+    global _TESS
+    if _TESS is not None:
+        return _TESS
+    if shutil.which('tesseract'):
+        _TESS = True
+        return True
+    try:
+        subprocess.run(['sudo', 'apt-get', 'update', '-qq'], timeout=300,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run(['sudo', 'apt-get', 'install', '-y', '-qq', 'tesseract-ocr'], timeout=600,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception:
+        pass
+    _TESS = shutil.which('tesseract') is not None
+    return _TESS
+
 def ocr_card(image_path):
     """Reads the verse text and the reference printed on the card itself, so the
     name comes from what the card actually says rather than from a file name
     Telegram may have shortened. Returns (text, reference) or (None, None)."""
+    if not ensure_tesseract():
+        return None, None
     big = str(image_path) + '.ocr.png'
     try:
         subprocess.run(['ffmpeg', '-v', 'error', '-y', '-i', str(image_path),
@@ -135,8 +158,10 @@ def name_from_card_name(card_name):
     return base[:last.start()], _ref_from_match(last)
 
 def clean_text(text):
-    text = re.sub(r'[\\/:*?"<>|]', ' ', text or '')   # only what a file name cannot hold
-    return ' '.join(text.split()).strip(' -\u2013\u2014|:;,.')
+    # Google Drive holds almost anything; only the path separators and control
+    # characters have to go, so the verse reads exactly as the card prints it.
+    text = re.sub(r'[\\/\x00-\x1f]', ' ', text or '')
+    return ' '.join(text.split()).strip(' -\u2013\u2014|;,.')
 
 def derive_stem(image_path, card_name, index):
     """His rule (22 Dec 2026): the file is named after the whole verse the card
