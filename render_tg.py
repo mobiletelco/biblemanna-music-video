@@ -12,11 +12,13 @@ from the TELEGRAM_BOT_TOKEN env (repository secret), never from the payload.
 
 JOB_JSON: {"chat_id": "123...", "images": ["file_id",...], "audios": ["file_id",...]}
 Outputs: post/<name>.mp4 (original size) and story/<name>.mp4 (1080x1920,
-corner-detected pad) sent back to the private chat as videos, then a summary
-message. 1-10 images and 1-10 audios per batch, 20 MB Telegram download cap
-per input (bot API limit).
+corner-detected pad) written to out-videos/. Nothing is sent to Telegram: the
+callback puts the files in the Drive folders and writes the sheet rows with
+their tick columns, and that is where the batch status lives (his rule,
+22 Dec 2026). 1-10 images and 1-10 audios per batch, 20 MB Telegram download
+cap per input (bot API limit).
 """
-import json, math, os, pathlib, subprocess, sys, tempfile, urllib.request, urllib.parse
+import json, math, os, pathlib, re, subprocess, sys, tempfile, urllib.request, urllib.parse
 
 TOKEN = os.environ.get('TELEGRAM_BOT_TOKEN', '')
 # Owner-only allowlist: comma-separated Telegram chat IDs, set as a repository
@@ -75,21 +77,43 @@ def detect_bg_color(image_path):
     avg = sum(sum(p) / 3 for p in pixels) / len(pixels)
     return 'white' if avg > 180 else 'black'
 
-def send_video(chat, video):
-    # Sent as a document, not a video: byte-exact FULL HD delivery with no
-    # server-side recompression. MP4 documents still play inline in clients.
-    boundary = 'bm-boundary-6019'
-    head = (f'--{boundary}\r\nContent-Disposition: form-data; name="chat_id"\r\n\r\n{chat}\r\n'
-            f'--{boundary}\r\nContent-Disposition: form-data; name="document"; filename="{video.name}"\r\nContent-Type: video/mp4\r\n\r\n').encode()
-    req = urllib.request.Request('https://api.telegram.org/bot' + TOKEN + '/sendDocument',
-        data=head + video.read_bytes() + f'\r\n--{boundary}--\r\n'.encode(),
-        headers={'Content-Type': 'multipart/form-data; boundary=' + boundary})
-    try:
-        with urllib.request.urlopen(req, timeout=180) as r:
-            if not json.load(r).get('ok'):
-                raise RuntimeError()
-    except Exception:
-        raise RuntimeError('Video delivery failed') from None
+BOOKS = (r'(?:[1-3]\s*(?:John|Samuel|Kings|Corinthians|Thessalonians|Timothy|Peter|Chronicles)'
+         r'|Genesis|Exodus|Leviticus|Numbers|Deuteronomy|Joshua|Judges|Ruth|Ezra|Nehemiah|Esther|Job'
+         r'|Psalms?|Proverbs|Ecclesiastes|Song of Solomon|Song of Songs|Isaiah|Jeremiah|Lamentations'
+         r'|Ezekiel|Daniel|Hosea|Joel|Amos|Obadiah|Jonah|Micah|Nahum|Habakkuk|Zephaniah|Haggai'
+         r'|Zechariah|Malachi|Matthew|Mark|Luke|John|Acts|Romans|Galatians|Ephesians|Philippians'
+         r'|Colossians|Titus|Philemon|Hebrews|James|Jude|Revelation'
+         r'|Gen|Ex|Lev|Num|Deut|Josh|Judg|Neh|Est|Psa?|Prov|Eccl|Isa|Jer|Lam|Ezek|Dan|Hos|Obad'
+         r'|Mic|Nah|Hab|Zeph|Hag|Zech|Mal|Matt|Mk|Lk|Jn|Rom|Gal|Eph|Phil|Col|Tit|Philem|Heb|Jas|Rev)')
+REF_RE = re.compile('(' + BOOKS + r')\.?\s*(\d{1,3})\s*[:.\-\u2013]\s*(\d{1,3})(?:\s*[-\u2013]\s*(\d{1,3}))?', re.I)
+
+def reference_stem(name, index):
+    """His rule (22 Dec 2026): the file is named after the verse reference printed
+    on that card, not BibleManna-NN. The reference is read from the card's own
+    name (the Drive file name he sends, which carries the reference at the end).
+    Falls back to BibleManna-NN when the name holds no reference."""
+    if not name:
+        return f'BibleManna-{index + 1:02d}'
+    base = str(name).rsplit('/', 1)[-1]
+    last = None
+    for m in REF_RE.finditer(base):
+        last = m
+    if not last:
+        return f'BibleManna-{index + 1:02d}'
+    book = ' '.join(last.group(1).split())
+    stem = f'{book} {last.group(2)}.{last.group(3)}'
+    if last.group(4):
+        stem += f'-{last.group(4)}'
+    # Only what a file name cannot hold is replaced; the reference stays readable.
+    stem = re.sub(r'[\\/:*?"<>|]', '.', stem).strip(' .')
+    return stem or f'BibleManna-{index + 1:02d}'
+
+def unique_stem(stem, used):
+    if stem not in used:
+        used[stem] = 1
+        return stem
+    used[stem] += 1
+    return f'{stem} ({used[stem]})'
 
 def render(job, folder, out):
     images = job['images']; audios = job['audios']
@@ -106,7 +130,10 @@ def render(job, folder, out):
     audio_lens = [ffprobe_duration(p) for p in audio_paths]
     sections = [max(1, int(math.ceil(l / VIDEO_DURATION))) for l in audio_lens]
     total_sections = sum(sections)
-    for i, fid in enumerate(images):
+    used_stems = {}
+    for i, item in enumerate(images):
+        fid = item.get('file_id') if isinstance(item, dict) else item
+        card_name = item.get('name') if isinstance(item, dict) else None
         image = folder / f'image-{i}.input'
         download(fid, image)
         # His rule: consecutive 30 s sections of the MP3 across the images, one
@@ -123,7 +150,7 @@ def render(job, folder, out):
         offset = slot * VIDEO_DURATION
         remaining = audio_len - offset
         short = remaining < VIDEO_DURATION
-        stem = f'BibleManna-{i+1:02d}'
+        stem = unique_stem(reference_stem(card_name, i), used_stems)
         common_in = ['-loop', '1', '-i', str(image)]
         if offset > 0:
             common_in += ['-ss', str(offset)]
@@ -160,17 +187,12 @@ if __name__ == '__main__':
         out = pathlib.Path(os.environ.get('OUT_DIR', 'out-videos'))
         with tempfile.TemporaryDirectory(prefix='bm-') as tmp:
             videos = render(job, pathlib.Path(tmp), out)
-            for post, story, audio_name, short in videos:
-                send_video(chat, post)
-                send_video(chat, story)
+            # His rule (22 Dec 2026): nothing is sent to Telegram for videos, not
+            # even a status line. The finished files stay in out-videos/ for the
+            # callback, which puts them in the Drive folders and writes the sheet
+            # rows with the tick columns - that is where the status lives.
             shorts = sum(1 for *_, s in videos if s)
-            note = f' ({shorts} audio track(s) shorter than 30s - trailing silence kept)' if shorts else ''
-            api('sendMessage', {'chat_id': chat,
-                'text': f'BibleManna videos done: {len(videos)} images x2 formats (post + story){note}.'})
+            print(f'rendered {len(videos)} images x2 formats (post + story)'
+                  + (f', {shorts} audio track(s) shorter than 30s' if shorts else ''))
     except Exception:
-        try:
-            api('sendMessage', {'chat_id': chat,
-                'text': 'Music video failed. Check file sizes and formats, then try a new batch. No automatic resend.'})
-        except Exception:
-            pass
         raise SystemExit('Video job failed. Private media and bot details are omitted from logs.') from None
