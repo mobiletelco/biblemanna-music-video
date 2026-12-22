@@ -130,6 +130,7 @@ def ensure_tesseract():
     except Exception:
         pass
     _TESS = shutil.which('tesseract') is not None
+    print('tesseract install attempted, present=' + str(_TESS), flush=True)
     return _TESS
 
 def ocr_card(image_path):
@@ -210,6 +211,8 @@ def derive_stem(image_path, card_name, index, forced):
         kind = 'white quote card' if seen == 'white' else 'black verse card'
         warn = f'card {index + 1} looks like a {kind}'
     info = ocr_card(image_path) or {}
+    print(f'card {index + 1}: bg={seen} forced={forced} tesseract={bool(_TESS)} '
+          f'ocr_kind={info.get("kind") or "none"} chars={len((info.get("text") or ""))}', flush=True)
     text, ref, attrib = info.get('text'), info.get('ref'), info.get('attrib')
     if style == 'white':
         if not attrib:
@@ -329,5 +332,10 @@ if __name__ == '__main__':
             shorts = sum(1 for *_, s in videos if s)
             print(f'rendered {len(videos)} images x2 formats (post + story)'
                   + (f', {shorts} audio track(s) shorter than 30s' if shorts else ''))
-    except Exception:
+    except Exception as e:
+        # Diagnostic: the class and our own message, never the token or file ids.
+        import traceback
+        print('RENDER ERROR: ' + type(e).__name__ + ': ' + str(e)[:300])
+        tb = traceback.format_exc().splitlines()
+        print('RENDER TRACE: ' + ' | '.join(l.strip() for l in tb[-6:])[:900])
         raise SystemExit('Video job failed. Private media and bot details are omitted from logs.') from None
