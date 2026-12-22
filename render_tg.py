@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 """BibleManna video renderer - Telegram file-ID variant for GitHub Actions.
 
-Same render semantics as render_local.py (= the user's Windows BibleVideoBot
-script): one MP3 per image in sequential rotation, each from its beginning,
-30s cap, short audio plays once then silence (flagged, never looped).
+Same render semantics as the user's Windows BibleVideoBot script, with his
+long-MP3 rule: a 30 s MP3 plays in full on every image; a longer MP3 runs in
+consecutive 30 s sections across the images (1st image 0-30, 2nd 30-60, ...),
+restarting from the beginning when it runs out. Each audio file is consumed
+section by section before the next one is used; the last section may be short
+and keeps trailing silence (flagged, never looped).
 Inputs arrive as Telegram file IDs in JOB_JSON; the bot token comes only
 from the TELEGRAM_BOT_TOKEN env (repository secret), never from the payload.
 
@@ -13,7 +16,7 @@ corner-detected pad) sent back to the private chat as videos, then a summary
 message. 1-10 images and 1-10 audios per batch, 20 MB Telegram download cap
 per input (bot API limit).
 """
-import json, os, pathlib, subprocess, sys, tempfile, urllib.request, urllib.parse
+import json, math, os, pathlib, subprocess, sys, tempfile, urllib.request, urllib.parse
 
 TOKEN = os.environ.get('TELEGRAM_BOT_TOKEN', '')
 # Owner-only allowlist: comma-separated Telegram chat IDs, set as a repository
@@ -100,15 +103,31 @@ def render(job, folder, out):
     post_dir = out / 'post'; story_dir = out / 'story'
     post_dir.mkdir(parents=True, exist_ok=True); story_dir.mkdir(parents=True, exist_ok=True)
     videos = []
+    audio_lens = [ffprobe_duration(p) for p in audio_paths]
+    sections = [max(1, int(math.ceil(l / VIDEO_DURATION))) for l in audio_lens]
+    total_sections = sum(sections)
     for i, fid in enumerate(images):
         image = folder / f'image-{i}.input'
         download(fid, image)
-        audio = audio_paths[i % len(audio_paths)]
-        audio_len = ffprobe_duration(audio)
-        short = audio_len < VIDEO_DURATION
+        # His rule: consecutive 30 s sections of the MP3 across the images, one
+        # audio file consumed before the next, restarting at the beginning when
+        # it runs out. A 30 s (or shorter) MP3 has one section, so it plays in
+        # full on every image exactly as before.
+        slot = i % total_sections
+        ai = 0
+        while slot >= sections[ai]:
+            slot -= sections[ai]
+            ai += 1
+        audio = audio_paths[ai]
+        audio_len = audio_lens[ai]
+        offset = slot * VIDEO_DURATION
+        remaining = audio_len - offset
+        short = remaining < VIDEO_DURATION
         stem = f'BibleManna-{i+1:02d}'
-        common_in = ['-loop', '1', '-i', str(image), '-i', str(audio),
-                     '-t', str(VIDEO_DURATION), '-r', str(FPS)]
+        common_in = ['-loop', '1', '-i', str(image)]
+        if offset > 0:
+            common_in += ['-ss', str(offset)]
+        common_in += ['-i', str(audio), '-t', str(VIDEO_DURATION), '-r', str(FPS)]
         common_enc = ['-c:v', 'libx264', '-profile:v', 'baseline', '-preset', 'medium',
                       '-pix_fmt', 'yuv420p', '-b:v', '2000k',
                       '-c:a', 'aac', '-b:a', '128k', '-ar', '44100',
