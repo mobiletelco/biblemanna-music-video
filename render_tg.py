@@ -456,10 +456,11 @@ def derive_stem(image_path, card_name, index, forced):
         words = clean_text(text) if text else clean_text(_repair_name(card_name))
         if words:
             return style, words, warn
-        return style, f'BibleManna-{index + 1:02d}', warn
+        # Nothing readable at all: never fall back to a raw BibleManna-NN name.
+        return style, clean_text(_repair_name(card_name)) or '', warn
     text = clean_text(text)
     if not text:
-        return style, tail, warn
+        return style, (tail or clean_text(_repair_name(card_name)) or ''), warn
     room = MAX_NAME - len(tail) - 3
     if len(text) > room:
         text = text[:max(0, room)]
