@@ -87,26 +87,43 @@ BOOKS = (r'(?:[1-3]\s*(?:John|Samuel|Kings|Corinthians|Thessalonians|Timothy|Pet
          r'|Mic|Nah|Hab|Zeph|Hag|Zech|Mal|Matt|Mk|Lk|Jn|Rom|Gal|Eph|Phil|Col|Tit|Philem|Heb|Jas|Rev)')
 REF_RE = re.compile('(' + BOOKS + r')\.?\s*(\d{1,3})\s*[:.\-\u2013]\s*(\d{1,3})(?:\s*[-\u2013]\s*(\d{1,3}))?', re.I)
 
-def reference_stem(name, index):
-    """His rule (22 Dec 2026): the file is named after the verse reference printed
-    on that card, not BibleManna-NN. The reference is read from the card's own
-    name (the Drive file name he sends, which carries the reference at the end).
+MAX_NAME = 180
+
+def verse_stem(name, index):
+    """His rule (22 Dec 2026): the file is named after the whole verse the card
+    carries, then a dash, then the reference - for example
+    "The name of the LORD is a strong tower - Proverbs 18.10".
+    The verse text and the reference are read from the card's own file name (the
+    Drive name he sends, which the card generator builds from the verse and the
+    reference at its end). Nothing is paraphrased or shortened; only characters
+    a file name cannot hold are removed and repeated spaces are collapsed. Past
+    MAX_NAME the text is trimmed at a word boundary and the reference is kept.
     Falls back to BibleManna-NN when the name holds no reference."""
+    fallback = f'BibleManna-{index + 1:02d}'
     if not name:
-        return f'BibleManna-{index + 1:02d}'
+        return fallback
     base = str(name).rsplit('/', 1)[-1]
     last = None
     for m in REF_RE.finditer(base):
         last = m
     if not last:
-        return f'BibleManna-{index + 1:02d}'
+        return fallback
     book = ' '.join(last.group(1).split())
-    stem = f'{book} {last.group(2)}.{last.group(3)}'
+    ref = f'{book} {last.group(2)}.{last.group(3)}'
     if last.group(4):
-        stem += f'-{last.group(4)}'
-    # Only what a file name cannot hold is replaced; the reference stays readable.
-    stem = re.sub(r'[\\/:*?"<>|]', '.', stem).strip(' .')
-    return stem or f'BibleManna-{index + 1:02d}'
+        ref += f'-{last.group(4)}'
+    text = base[:last.start()]
+    text = re.sub(r'[\\/:*?"<>|]', ' ', text)      # only what a file name cannot hold
+    text = ' '.join(text.split()).strip(' -\u2013\u2014|:;,.')
+    if not text:
+        return ref
+    room = MAX_NAME - len(ref) - 3                    # " - " plus the reference
+    if len(text) > room:
+        text = text[:max(0, room)]
+        if ' ' in text:
+            text = text[:text.rfind(' ')]
+        text = text.rstrip(' -\u2013\u2014|:;,.')
+    return f'{text} - {ref}' if text else ref
 
 def unique_stem(stem, used):
     if stem not in used:
@@ -150,7 +167,7 @@ def render(job, folder, out):
         offset = slot * VIDEO_DURATION
         remaining = audio_len - offset
         short = remaining < VIDEO_DURATION
-        stem = unique_stem(reference_stem(card_name, i), used_stems)
+        stem = unique_stem(verse_stem(card_name, i), used_stems)
         common_in = ['-loop', '1', '-i', str(image)]
         if offset > 0:
             common_in += ['-ss', str(offset)]
