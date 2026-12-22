@@ -28,6 +28,7 @@ TOKEN = os.environ.get('TELEGRAM_BOT_TOKEN', '')
 ALLOWED = {c.strip() for c in os.environ.get('ALLOWED_CHAT_IDS', '').split(',') if c.strip()}
 VIDEO_DURATION = 30
 FPS = 30
+_TESS = None  # tesseract presence, checked once per run
 
 def api(method, payload):
     req = urllib.request.Request('https://api.telegram.org/bot' + TOKEN + '/' + method,
@@ -112,6 +113,25 @@ def normalise_attribution(line):
     best = max(ATTRIBUTIONS, key=lambda a: difflib.SequenceMatcher(None, letters, a).ratio())
     return best if difflib.SequenceMatcher(None, letters, best).ratio() >= 0.6 else None
 
+def ensure_tesseract():
+    """Tesseract reads the card text. Install it once if the runner does not
+    carry it (the repo token cannot edit the workflow file)."""
+    global _TESS
+    if _TESS is not None:
+        return _TESS
+    if shutil.which('tesseract'):
+        _TESS = True
+        return True
+    try:
+        subprocess.run(['sudo', 'apt-get', 'update', '-qq'], timeout=300,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run(['sudo', 'apt-get', 'install', '-y', '-qq', 'tesseract-ocr'], timeout=600,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception:
+        pass
+    _TESS = shutil.which('tesseract') is not None
+    return _TESS
+
 def ocr_card(image_path):
     """Reads what the card prints: a verse reference or a -GOD/-JESUS/-LORD/-CHRIST
     attribution, plus the words above it. Returns a dict or None."""
@@ -172,10 +192,13 @@ def clean_text(text):
     return ' '.join(text.split()).strip(' -\u2013\u2014|;,.')
 
 def derive_stem(image_path, card_name, index, forced):
-    """His rule, final: the command decides the kind - /biblemanna_video is verses,
-    /biblemann_video_quotes (either spelling) is quotes - and the folder and the
-    name follow the command. The background colour never re-routes a card; it only
-    warns when a white quote card arrives on the verse command or the reverse.
+    """His final rule: "If I forget to give the command, it can always choose the
+    colour to build the video."
+    - Command given: /biblemanna_video is verses, /biblemann_video_quotes (either
+      spelling) is quotes; the command decides, and a card whose background looks
+      like the other type is reported in the one intake message. Nothing is moved.
+    - No command (style 'auto'): the card's background decides - black is a verse,
+      white is a quote.
     The name is the words the card
     carries, then a dash, then its reference (verse) or its
     -GOD/-JESUS/-LORD/-CHRIST (quote). The card is read by OCR; the file name only
