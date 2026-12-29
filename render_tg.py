@@ -572,4 +572,12 @@ if __name__ == '__main__':
         print('RENDER ERROR: ' + type(e).__name__ + ': ' + str(e)[:300])
         tb = traceback.format_exc().splitlines()
         print('RENDER TRACE: ' + ' | '.join(l.strip() for l in tb[-6:])[:900])
+        # The reason goes to the failure callback so the bot can name it in the
+        # chat instead of a bare "0 added to queue" (his rule, 29 Dec 2026).
+        try:
+            reason_dir = pathlib.Path(os.environ.get('OUT_DIR', 'out-videos'))
+            reason_dir.mkdir(parents=True, exist_ok=True)
+            (reason_dir / 'reason.txt').write_text(type(e).__name__ + ': ' + str(e)[:160])
+        except Exception:
+            pass
         raise SystemExit('Video job failed. Private media and bot details are omitted from logs.') from None
