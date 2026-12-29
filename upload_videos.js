@@ -12,14 +12,23 @@
 const fs = require('fs');
 const path = require('path');
 
-const [outDir, style, chatId, batchId] = process.argv.slice(2);
+let [outDir, style, chatId, batchId] = process.argv.slice(2);
 const { CALLBACK_URL, CALLBACK_SECRET } = process.env;
+// A repository_dispatch payload is one JSON object: when the workflow does not
+// pass the values as arguments, they come from JOB_JSON (29 Dec 2026 fix - the
+// old workflow read a nested client_payload.job that the router never sent).
+let JOB = {};
+try { JOB = JSON.parse(process.env.JOB_JSON || '{}'); } catch (e) { JOB = {}; }
+style = style || JOB.style || 'black';
+chatId = chatId || (JOB.chat_id === undefined ? '' : String(JOB.chat_id));
+batchId = batchId || JOB.batch_id || '';
 // Text->video batches run in parts: every callback carries its part number so
 // the router can hold the summary until the last one lands (29 Dec 2026).
 const MODE = process.env.VIDEO_MODE || '';
 const CHUNK = process.env.CHUNK || '';
 const CHUNKS = process.env.CHUNKS || '';
 if (!CALLBACK_URL || !CALLBACK_SECRET) throw new Error('callback config missing');
+if (!chatId) throw new Error('job payload has no chat_id');
 
 const MAX_REQ_BYTES = 19 * 1024 * 1024; // encoded JSON budget per request
 const MAX_FILE_BYTES = 14 * 1024 * 1024; // single-video ceiling (~8 MB expected)
