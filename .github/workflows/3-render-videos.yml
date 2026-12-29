@@ -45,8 +45,5 @@ jobs:
           CALLBACK_SECRET: ${{ secrets.CALLBACK_SECRET }}
           CHAT_ID: ${{ fromJSON(github.event.client_payload.job || github.event.inputs.job).chat_id }}
           BATCH_ID: ${{ fromJSON(github.event.client_payload.job || github.event.inputs.job).batch_id }}
-        run: |
-          REASON=$(python3 -c "import json,os;p='out-videos/reason.txt';print(json.dumps((open(p).read().strip() if os.path.exists(p) else '')[:160]))" 2>/dev/null || echo '""')
-          [ -z "$REASON" ] && REASON='""'
-          curl -sS -X POST "$CALLBACK_URL" -H 'Content-Type: application/json' \
-            -d "{\"callback_secret\":\"$CALLBACK_SECRET\",\"kind\":\"videos\",\"chat_id\":$CHAT_ID,\"batch_id\":\"$BATCH_ID\",\"status\":\"failed\",\"reason\":$REASON,\"count\":0,\"done\":true,\"files\":[]}"
+          STAGE: ${{ job.status }}
+        run: node report_failure.js
