@@ -5,8 +5,15 @@
 // so the failure carried no reason at all.
 const fs = require('fs');
 
-const { CALLBACK_URL, CALLBACK_SECRET, CHAT_ID, BATCH_ID, REASON, STAGE } = process.env;
+const { CALLBACK_URL, CALLBACK_SECRET, REASON, STAGE } = process.env;
 if (!CALLBACK_URL || !CALLBACK_SECRET) throw new Error('callback config missing');
+
+// The dispatch payload carries the job; a missing or malformed payload must not
+// stop the failure report itself (that is what left him with silence on 29 Dec).
+let JOB = {};
+try { JOB = JSON.parse(process.env.JOB_JSON || '{}'); } catch (e) { JOB = {}; }
+const CHAT_ID = process.env.CHAT_ID || (JOB.chat_id === undefined ? '' : String(JOB.chat_id));
+const BATCH_ID = process.env.BATCH_ID || JOB.batch_id || '';
 
 let reason = (REASON || '').trim();
 if (!reason) {
@@ -34,9 +41,11 @@ const payload = {
   done: true,
   files: []
 };
-if (process.env.CHUNK) payload.chunk = Number(process.env.CHUNK);
-if (process.env.CHUNKS) payload.chunks = Number(process.env.CHUNKS);
-if (process.env.MODE) payload.mode = process.env.MODE;
+const CHUNK = process.env.CHUNK || JOB.chunk;
+const CHUNKS = process.env.CHUNKS || JOB.chunks;
+if (CHUNK) payload.chunk = Number(CHUNK);
+if (CHUNKS) payload.chunks = Number(CHUNKS);
+if (process.env.MODE || JOB.mode) payload.mode = process.env.MODE || JOB.mode;
 
 (async () => {
   const res = await fetch(CALLBACK_URL, {
