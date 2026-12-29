@@ -6,6 +6,11 @@ name: BibleManna text to videos
 # Telegram except the result.
 # The router slices a long list into parts of 6 cards, so no job carries more
 # than the renderer can finish inside its 15-minute limit.
+#
+# The whole dispatch payload travels as ONE env value (JOB_JSON): the router
+# sends chat_id, style, cards, audios, batch_id, chunk, chunks at the top level
+# of client_payload, and the first live run (29 Dec, 15:07) failed because the
+# workflow looked for a nested client_payload.job that was never sent.
 on:
   workflow_dispatch:
     inputs:
@@ -24,6 +29,8 @@ jobs:
   render:
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    env:
+      JOB_JSON: ${{ github.event.inputs.job || toJSON(github.event.client_payload) }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -45,15 +52,13 @@ jobs:
       - name: Install deps
         run: npm init -y && npm install puppeteer-core
       - name: Write the list from the job
-        env:
-          JOB_JSON: ${{ github.event.client_payload.job || github.event.inputs.job }}
         run: |
-          python3 -c "import json,os; j=json.loads(os.environ['JOB_JSON']); open('list.txt','w').write('\n\n'.join(c['body']+'\n'+c['ref'] for c in j['cards']))"
-          echo "STYLE=${{ fromJSON(github.event.client_payload.job || github.event.inputs.job).style || 'black' }}" >> "$GITHUB_ENV"
+          python3 write_list.py
           wc -l list.txt
       - name: Render cards from the list
         run: |
           set -o pipefail
+          STYLE=$(python3 -c "import json,os; print((json.loads(os.environ['JOB_JSON']).get('style') or 'black'))")
           BG='#000000'; [ "$STYLE" = "white" ] && BG='#ffffff'
           node render_text_cards.js list.txt out-cards "$BG" 2>&1 | tee cards.log
       - name: Callback with the rendered cards
@@ -61,36 +66,23 @@ jobs:
         env:
           CALLBACK_URL: ${{ secrets.CALLBACK_URL }}
           CALLBACK_SECRET: ${{ secrets.CALLBACK_SECRET }}
-          CHAT_ID: ${{ fromJSON(github.event.client_payload.job || github.event.inputs.job).chat_id }}
-          BATCH_ID: ${{ fromJSON(github.event.client_payload.job || github.event.inputs.job).batch_id }}
-          JOB_JSON: ${{ github.event.client_payload.job || github.event.inputs.job }}
-        run: node upload_text_cards.js out-cards "$STYLE" "$CHAT_ID" "$BATCH_ID"
+        run: node upload_text_cards.js out-cards
       - name: Render videos
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           ALLOWED_CHAT_IDS: ${{ vars.ALLOWED_CHAT_IDS }}
-          JOB_JSON: ${{ github.event.client_payload.job || github.event.inputs.job }}
         run: python3 render_text.py
       - name: Callback with rendered videos
         if: success()
         env:
           CALLBACK_URL: ${{ secrets.CALLBACK_URL }}
           CALLBACK_SECRET: ${{ secrets.CALLBACK_SECRET }}
-          STYLE: ${{ fromJSON(github.event.client_payload.job || github.event.inputs.job).style || 'black' }}
-          CHAT_ID: ${{ fromJSON(github.event.client_payload.job || github.event.inputs.job).chat_id }}
-          BATCH_ID: ${{ fromJSON(github.event.client_payload.job || github.event.inputs.job).batch_id }}
           VIDEO_MODE: text
-          CHUNK: ${{ fromJSON(github.event.client_payload.job || github.event.inputs.job).chunk }}
-          CHUNKS: ${{ fromJSON(github.event.client_payload.job || github.event.inputs.job).chunks }}
-        run: node upload_videos.js out-videos "$STYLE" "$CHAT_ID" "$BATCH_ID"
+        run: node upload_videos.js out-videos
       - name: Report render failure
         if: failure()
         env:
           CALLBACK_URL: ${{ secrets.CALLBACK_URL }}
           CALLBACK_SECRET: ${{ secrets.CALLBACK_SECRET }}
-          CHAT_ID: ${{ fromJSON(github.event.client_payload.job || github.event.inputs.job).chat_id }}
-          BATCH_ID: ${{ fromJSON(github.event.client_payload.job || github.event.inputs.job).batch_id }}
-          CHUNK: ${{ fromJSON(github.event.client_payload.job || github.event.inputs.job).chunk }}
-          CHUNKS: ${{ fromJSON(github.event.client_payload.job || github.event.inputs.job).chunks }}
           MODE: text
         run: node report_failure.js
