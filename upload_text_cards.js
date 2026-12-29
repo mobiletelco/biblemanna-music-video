@@ -9,13 +9,17 @@
 const fs = require('fs');
 const path = require('path');
 
-const [dir, style, chatId, batchId] = process.argv.slice(2);
+const [dir, argStyle, argChat, argBatch] = process.argv.slice(2);
 const { CALLBACK_URL, CALLBACK_SECRET, JOB_JSON } = process.env;
 if (!CALLBACK_URL || !CALLBACK_SECRET) throw new Error('callback config missing');
 
 const MAX_REQ_BYTES = 19 * 1024 * 1024;
 
 const job = JSON.parse(JOB_JSON || '{}');
+const style = argStyle || job.style || 'black';
+const chatId = argChat || (job.chat_id === undefined ? '' : String(job.chat_id));
+const batchId = argBatch || job.batch_id || '';
+if (!chatId) throw new Error('job payload has no chat_id');
 const cards = job.cards || [];
 
 (async () => {
