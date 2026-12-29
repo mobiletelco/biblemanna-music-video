@@ -8,7 +8,7 @@
 const fs = require('fs');
 const path = require('path');
 
-const [dir, style, chatId] = process.argv.slice(2);
+const [dir, style, chatId, batchId] = process.argv.slice(2);
 const { CALLBACK_URL, CALLBACK_SECRET } = process.env;
 if (!CALLBACK_URL || !CALLBACK_SECRET) throw new Error('callback config missing');
 
@@ -43,7 +43,7 @@ function captionFromFilename(fileName) {
   const flush = async (done) => {
     if (!chunk.length) return;
     idx++;
-    const payload = { callback_secret: CALLBACK_SECRET, kind: 'cards', style, chat_id: chatId,
+    const payload = { callback_secret: CALLBACK_SECRET, kind: 'cards', style, chat_id: chatId, batch_id: batchId || '',
                       count: chunk.length, done, files: chunk };
     const body = JSON.stringify(payload);
     const bytes = Buffer.byteLength(body);
