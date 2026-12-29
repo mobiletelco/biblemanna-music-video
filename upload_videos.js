@@ -14,6 +14,11 @@ const path = require('path');
 
 const [outDir, style, chatId, batchId] = process.argv.slice(2);
 const { CALLBACK_URL, CALLBACK_SECRET } = process.env;
+// Text->video batches run in parts: every callback carries its part number so
+// the router can hold the summary until the last one lands (29 Dec 2026).
+const MODE = process.env.VIDEO_MODE || '';
+const CHUNK = process.env.CHUNK || '';
+const CHUNKS = process.env.CHUNKS || '';
 if (!CALLBACK_URL || !CALLBACK_SECRET) throw new Error('callback config missing');
 
 const MAX_REQ_BYTES = 19 * 1024 * 1024; // encoded JSON budget per request
@@ -47,6 +52,9 @@ try { mismatch = JSON.parse(fs.readFileSync(path.join(outDir, 'meta.json'), 'utf
       count: chunk.length, done,
       files: chunk.map(f => ({ name: f.name, fmt: f.fmt, style: f.style, b64: fs.readFileSync(f.path).toString('base64') }))
     };
+    if (MODE) payload.mode = MODE;
+    if (CHUNK) payload.chunk = Number(CHUNK);
+    if (CHUNKS) payload.chunks = Number(CHUNKS);
     if (done && mismatch.length) payload.mismatch = mismatch;
     const body = JSON.stringify(payload);
     const bytes = Buffer.byteLength(body);
