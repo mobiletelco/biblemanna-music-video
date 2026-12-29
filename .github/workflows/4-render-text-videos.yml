@@ -1,0 +1,96 @@
+name: BibleManna text to videos
+# His request (29 Dec 2026): send the verse/quote list as TEXT, not as card
+# images. The cards are rendered from that text here, then each card becomes a
+# 30 s Post (1080x1350) + Story (1080x1920) video with his audio. The callback
+# puts them in his Drive folders and writes the sheet rows; nothing goes to
+# Telegram except the result.
+# The router slices a long list into parts of 6 cards, so no job carries more
+# than the renderer can finish inside its 15-minute limit.
+on:
+  workflow_dispatch:
+    inputs:
+      job:
+        description: 'JSON: {"chat_id","style","cards":[{"body","ref"}],"audios":[file ids],"batch_id","chunk","chunks"}'
+        required: true
+        type: string
+  repository_dispatch:
+    types: [render-text-videos]
+permissions:
+  contents: read
+concurrency:
+  group: biblemanna-video
+  cancel-in-progress: false
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: '20' }
+      - name: Install FFmpeg
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+      - name: Locate or install Chrome
+        run: |
+          CHROME=$(which google-chrome || which google-chrome-stable || which chromium || which chromium-browser || true)
+          if [ -z "$CHROME" ]; then
+            wget -q -O /tmp/chrome.pub https://dl.google.com/linux/linux_signing_key.pub
+            sudo gpg --dearmor -o /usr/share/keyrings/google-chrome.gpg /tmp/chrome.pub
+            echo "deb [arch=amd64 signed-by=/usr/share/keyrings/google-chrome.gpg] http://dl.google.com/linux/chrome/deb/ stable main" | sudo tee /etc/apt/sources.list.d/google-chrome.list
+            sudo apt-get update -qq && sudo apt-get install -y -qq google-chrome-stable
+            CHROME=$(which google-chrome)
+          fi
+          echo "CHROME_PATH=$CHROME" >> "$GITHUB_ENV"
+          "$CHROME" --version
+      - name: Install deps
+        run: npm init -y && npm install puppeteer-core
+      - name: Write the list from the job
+        env:
+          JOB_JSON: ${{ github.event.client_payload.job || github.event.inputs.job }}
+        run: |
+          python3 -c "import json,os; j=json.loads(os.environ['JOB_JSON']); open('list.txt','w').write('\n\n'.join(c['body']+'\n'+c['ref'] for c in j['cards']))"
+          echo "STYLE=${{ fromJSON(github.event.client_payload.job || github.event.inputs.job).style || 'black' }}" >> "$GITHUB_ENV"
+          wc -l list.txt
+      - name: Render cards from the list
+        run: |
+          set -o pipefail
+          BG='#000000'; [ "$STYLE" = "white" ] && BG='#ffffff'
+          node render_text_cards.js list.txt out-cards "$BG" 2>&1 | tee cards.log
+      - name: Callback with the rendered cards
+        if: success()
+        env:
+          CALLBACK_URL: ${{ secrets.CALLBACK_URL }}
+          CALLBACK_SECRET: ${{ secrets.CALLBACK_SECRET }}
+          CHAT_ID: ${{ fromJSON(github.event.client_payload.job || github.event.inputs.job).chat_id }}
+          BATCH_ID: ${{ fromJSON(github.event.client_payload.job || github.event.inputs.job).batch_id }}
+          JOB_JSON: ${{ github.event.client_payload.job || github.event.inputs.job }}
+        run: node upload_text_cards.js out-cards "$STYLE" "$CHAT_ID" "$BATCH_ID"
+      - name: Render videos
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          ALLOWED_CHAT_IDS: ${{ vars.ALLOWED_CHAT_IDS }}
+          JOB_JSON: ${{ github.event.client_payload.job || github.event.inputs.job }}
+        run: python3 render_text.py
+      - name: Callback with rendered videos
+        if: success()
+        env:
+          CALLBACK_URL: ${{ secrets.CALLBACK_URL }}
+          CALLBACK_SECRET: ${{ secrets.CALLBACK_SECRET }}
+          STYLE: ${{ fromJSON(github.event.client_payload.job || github.event.inputs.job).style || 'black' }}
+          CHAT_ID: ${{ fromJSON(github.event.client_payload.job || github.event.inputs.job).chat_id }}
+          BATCH_ID: ${{ fromJSON(github.event.client_payload.job || github.event.inputs.job).batch_id }}
+          VIDEO_MODE: text
+          CHUNK: ${{ fromJSON(github.event.client_payload.job || github.event.inputs.job).chunk }}
+          CHUNKS: ${{ fromJSON(github.event.client_payload.job || github.event.inputs.job).chunks }}
+        run: node upload_videos.js out-videos "$STYLE" "$CHAT_ID" "$BATCH_ID"
+      - name: Report render failure
+        if: failure()
+        env:
+          CALLBACK_URL: ${{ secrets.CALLBACK_URL }}
+          CALLBACK_SECRET: ${{ secrets.CALLBACK_SECRET }}
+          CHAT_ID: ${{ fromJSON(github.event.client_payload.job || github.event.inputs.job).chat_id }}
+          BATCH_ID: ${{ fromJSON(github.event.client_payload.job || github.event.inputs.job).batch_id }}
+          CHUNK: ${{ fromJSON(github.event.client_payload.job || github.event.inputs.job).chunk }}
+          CHUNKS: ${{ fromJSON(github.event.client_payload.job || github.event.inputs.job).chunks }}
+          MODE: text
+        run: node report_failure.js
